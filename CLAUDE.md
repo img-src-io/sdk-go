@@ -72,3 +72,6 @@ Only two packages have tests:
 
 Tests use `github.com/stretchr/testify` (assert/require). Run a single test with `go test ./internal/utils/ -run TestPickBestUnionCandidate`.
 
+## Pull Requests
+
+Write PR titles and bodies in English. The body follows `.github/PULL_REQUEST_TEMPLATE.md`: Summary, Problem, Changes, Testing, Compatibility, Not covered, Follow-ups, Checklist. Drop sections that do not apply.
