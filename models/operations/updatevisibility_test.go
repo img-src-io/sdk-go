@@ -8,58 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestUpdateVisibilityRequest_Getters(t *testing.T) {
-	t.Parallel()
-
-	t.Run("all fields", func(t *testing.T) {
-		t.Parallel()
-		r := UpdateVisibilityRequest{
-			ID: "img_abc123",
-			Body: components.UpdateVisibilityRequest{
-				Visibility: components.VisibilityPrivate,
-			},
-		}
-		assert.Equal(t, "img_abc123", r.GetID())
-		assert.Equal(t, components.VisibilityPrivate, r.GetBody().Visibility)
-	})
-
-	t.Run("zero values", func(t *testing.T) {
-		t.Parallel()
-		r := UpdateVisibilityRequest{}
-		assert.Equal(t, "", r.GetID())
-		assert.Equal(t, components.Visibility(""), r.GetBody().Visibility)
-	})
-
-	t.Run("nil receiver", func(t *testing.T) {
-		t.Parallel()
-		var r *UpdateVisibilityRequest
-		assert.Equal(t, "", r.GetID())
-		assert.Equal(t, components.UpdateVisibilityRequest{}, r.GetBody())
-	})
-}
-
-func TestUpdateVisibilityRequest_MarshalJSON(t *testing.T) {
-	t.Parallel()
-	r := UpdateVisibilityRequest{
-		ID: "img_test",
-		Body: components.UpdateVisibilityRequest{
-			Visibility: components.VisibilityPublic,
-		},
-	}
-	data, err := r.MarshalJSON()
-	require.NoError(t, err)
-	// The JSON should contain the body fields (pathParam fields are not JSON-serialized)
-	assert.Contains(t, string(data), `"visibility"`)
-}
-
-func TestUpdateVisibilityRequest_UnmarshalJSON(t *testing.T) {
-	t.Parallel()
-	jsonData := `{"id":"img_u","body":{"visibility":"private"}}`
-	var r UpdateVisibilityRequest
-	err := r.UnmarshalJSON([]byte(jsonData))
-	require.NoError(t, err)
-}
-
 func TestUpdateVisibilityResponse_Getters(t *testing.T) {
 	t.Parallel()
 

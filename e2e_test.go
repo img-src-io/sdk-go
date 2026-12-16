@@ -64,13 +64,6 @@ func TestE2EIntegration(t *testing.T) {
 	require.NoError(t, png.Encode(&pngBuf, img))
 	pngData := pngBuf.Bytes()
 
-	tmpFile, err := os.CreateTemp("", "e2e-test-*.png")
-	require.NoError(t, err)
-	defer os.Remove(tmpFile.Name())
-	_, err = tmpFile.Write(pngData)
-	require.NoError(t, err)
-	require.NoError(t, tmpFile.Close())
-
 	// ---- 1. GetSettings ----
 	t.Run("GetSettings", func(t *testing.T) {
 		res, err := s.Settings.Get(ctx)
@@ -97,7 +90,8 @@ func TestE2EIntegration(t *testing.T) {
 
 	// ---- 3. UploadImage ----
 	t.Run("UploadImage", func(t *testing.T) {
-		targetPath := sdkgo.String("__sdk_e2e_test/go/test-image.png")
+		// TargetPath is a folder; the image is stored as __sdk_e2e_test/go/test-image.png.
+		targetPath := sdkgo.String("__sdk_e2e_test/go")
 		visibility := components.VisibilityPublic
 
 		res, err := s.Images.Upload(ctx, &operations.UploadImageRequestBody{
@@ -117,6 +111,7 @@ func TestE2EIntegration(t *testing.T) {
 		assert.NotEmpty(t, res.UploadResponse.URL)
 		assert.Greater(t, res.UploadResponse.Size, int64(0))
 		assert.Equal(t, components.VisibilityPublic, res.UploadResponse.Visibility)
+		assert.Equal(t, []string{"__sdk_e2e_test/go/test-image.png"}, res.UploadResponse.Paths)
 	})
 
 	require.NotEmpty(t, uploadedImageID, "Upload must succeed before continuing")
@@ -124,7 +119,7 @@ func TestE2EIntegration(t *testing.T) {
 	// ---- 4. ListImages (with retry) ----
 	t.Run("ListImages", func(t *testing.T) {
 		var found bool
-		path := sdkgo.String("__sdk_e2e_test/go/test-image.png")
+		path := sdkgo.String("__sdk_e2e_test/go")
 		for attempt := 0; attempt < 5; attempt++ {
 			res, err := s.Images.List(ctx, sdkgo.Int64(50), nil, path)
 			require.NoError(t, err)
