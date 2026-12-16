@@ -38,6 +38,6 @@ and delete these comments before you submit.
 ## Checklist
 
 - [ ] Tests added or updated for the changed behavior
-- [ ] Checks pass locally: `go build ./... && go test ./...`
+- [ ] Checks pass locally: `go build ./... && go vet ./... && go test ./...`
 - [ ] Docs updated (README, examples, CLAUDE.md) where behavior changed
-- [ ] Version bumped in `SDKVersion` in `imgsrc.go`, if this change is to be released
+- [ ] Version bumped in `sdkVersion` in `imgsrc.go`, if this change is to be released

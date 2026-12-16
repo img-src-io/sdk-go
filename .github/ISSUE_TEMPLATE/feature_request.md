@@ -12,5 +12,3 @@ A clear description of the problem. Ex. "I'm always frustrated when..."
 **Describe alternatives you've considered**:
 
 **Additional context**:
-
-**Note**: This SDK is auto-generated from the OpenAPI spec. API changes should be requested at https://github.com/img-src-io/api

@@ -27,22 +27,19 @@ PRs for README and documentation improvements are welcome.
 
 ### API Changes
 
-If you need new endpoints or parameters, please open an issue in the main API repository:
-
-<https://github.com/img-src-io/api>
+If the SDK is missing an endpoint or parameter, or does not match the API's behavior, open an issue in this repository: <https://github.com/img-src-io/sdk-go/issues>.
 
 ## Development
 
+The SDK is written and maintained by hand; no code generator is involved. Edit the Go files directly.
+
 ```bash
-# Run tests
-go test ./...
-
-# Run linter
+go build ./... && go vet ./... && go test ./...
 golangci-lint run
-
-# Format code
-go fmt ./...
+gofmt -l .
 ```
+
+Tests fake the API with `net/http/httptest` and check the request the SDK sends. When you change an operation, add or extend a test in `client_test.go`.
 
 ## Code of Conduct
 

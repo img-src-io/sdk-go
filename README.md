@@ -1,6 +1,6 @@
 # img-src Go SDK
 
-Developer-friendly & type-safe Go SDK specifically catered to leverage *img-src* API.
+Go client for the [img-src](https://img-src.io) image API: upload images, list and search them, manage transformation presets, and read settings and usage.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/img-src-io/sdk-go.svg)](https://pkg.go.dev/github.com/img-src-io/sdk-go)
 [![CI](https://github.com/img-src-io/sdk-go/actions/workflows/ci.yml/badge.svg)](https://github.com/img-src-io/sdk-go/actions/workflows/ci.yml)
@@ -8,444 +8,199 @@ Developer-friendly & type-safe Go SDK specifically catered to leverage *img-src*
 [![Go Version](https://img.shields.io/github/go-mod/go-version/img-src-io/sdk-go)](https://github.com/img-src-io/sdk-go)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-<br /><br />
+## Installation
 
-<!-- Start Summary [summary] -->
-## Summary
-
-img-src API: Image processing and delivery API.
-
-A serverless image processing and delivery API built on Cloudflare Workers with parameter-driven image transformation and on-demand transcoding.
-
-## Features
-
-- **Image Upload**: Store original images in R2 with SHA256-based deduplication
-- **On-Demand Transformation**: Resize, crop, and convert images via URL parameters
-- **Format Conversion**: WebP, AVIF, JPEG, PNG, JXL output formats
-- **Path Organization**: Organize images into folders with multiple paths per image
-- **CDN Caching**: Automatic edge caching for transformed images
-
-## Authentication
-
-Authenticate using API Keys with `imgsrc_` prefix. Create your API key at https://img-src.io/settings
-
-## Rate Limiting
-
-- **Free Plan**: 100 requests/minute
-- **Pro Plan**: 500 requests/minute
-
-Rate limit headers are included in all responses.
-<!-- End Summary [summary] -->
-
-<!-- Start Table of Contents [toc] -->
-## Table of Contents
-<!-- $toc-max-depth=2 -->
-* [img-src Go SDK](#img-src-go-sdk)
-  * [Features](#features)
-  * [Authentication](#authentication)
-  * [Rate Limiting](#rate-limiting)
-  * [SDK Installation](#sdk-installation)
-  * [SDK Example Usage](#sdk-example-usage)
-  * [Authentication](#authentication-1)
-  * [Available Resources and Operations](#available-resources-and-operations)
-  * [Pagination](#pagination)
-  * [Retries](#retries)
-  * [Error Handling](#error-handling)
-  * [Server Selection](#server-selection)
-  * [Custom HTTP Client](#custom-http-client)
-* [Development](#development)
-  * [Maturity](#maturity)
-  * [Contributions](#contributions)
-
-<!-- End Table of Contents [toc] -->
-
-<!-- Start SDK Installation [installation] -->
-## SDK Installation
-
-To add the SDK as a dependency to your project:
 ```bash
 go get github.com/img-src-io/sdk-go
 ```
-<!-- End SDK Installation [installation] -->
 
-<!-- Start SDK Example Usage [usage] -->
-## SDK Example Usage
+The module needs Go 1.22 or later.
 
-### Example
+## Quick start
+
+Create an API key (it starts with `imgsrc_`) at https://img-src.io/settings.
 
 ```go
 package main
 
 import (
 	"context"
-	imgsrc "github.com/img-src-io/sdk-go"
+	"fmt"
 	"log"
+	"os"
+
+	sdkgo "github.com/img-src-io/sdk-go"
+	"github.com/img-src-io/sdk-go/models/operations"
 )
 
 func main() {
 	ctx := context.Background()
+	s := sdkgo.New(sdkgo.WithSecurity(os.Getenv("IMGSRC_API_KEY")))
 
-	s := imgsrc.New(
-		imgsrc.WithSecurity("imgsrc_your_api_key_here"),
-	)
-
-	res, err := s.Settings.Get(ctx)
+	data, err := os.ReadFile("photo.jpg")
 	if err != nil {
 		log.Fatal(err)
 	}
-	if res.SettingsResponse != nil {
-		// handle response
+
+	res, err := s.Images.Upload(ctx, &operations.UploadImageRequestBody{
+		File:       &operations.File{FileName: "photo.jpg", Content: data},
+		TargetPath: sdkgo.String("blog/2024"), // a folder: stored as blog/2024/photo.jpg
+	})
+	if err != nil {
+		log.Fatal(err)
 	}
+
+	fmt.Println(res.UploadResponse.Paths[0])              // blog/2024/photo.jpg
+	fmt.Println(res.UploadResponse.AvailableFormats.Webp) // https://img-src.io/i/<user>/blog/2024/photo.webp
 }
-
 ```
-<!-- End SDK Example Usage [usage] -->
 
-<!-- Start Authentication [security] -->
-## Authentication
+## Operations
 
-### Per-Client Security Schemes
+All methods take a `context.Context` first and optional `operations.Option` values last.
 
-This SDK supports the following security scheme globally:
+| Method | API call | Notes |
+|--------|----------|-------|
+| `Images.Upload(ctx, *operations.UploadImageRequestBody)` | `POST /api/v1/images` | `TargetPath` is a folder |
+| `Images.List(ctx, limit, offset *int64, path *string)` | `GET /api/v1/images` | `path` filters by folder; paginated with `Next()` |
+| `Images.Search(ctx, q string, limit *int64)` | `GET /api/v1/images/search` | matches file names |
+| `Images.GetMetadata(ctx, id)` | `GET /api/v1/images/{id}` | |
+| `Images.Delete(ctx, id)` | `DELETE /api/v1/images/{id}` | deletes every path |
+| `Images.CreateSignedURL(ctx, id, *components.CreateSignedURLRequest)` | `POST /api/v1/images/{id}/signed-url` | Pro; body may be nil (1 hour) |
+| `Images.UpdateVisibility(ctx, id, components.UpdateVisibilityRequest)` | `PATCH /api/v1/images/{id}/visibility` | private needs Pro |
+| `Images.DeletePath(ctx, username, filepath)` | `DELETE /api/v1/images/path/{username}/{filepath}` | deletes the image with its last path |
+| `Presets.ListPresets(ctx)` | `GET /api/v1/settings/presets` | Pro |
+| `Presets.CreatePreset(ctx, *components.CreatePresetRequest)` | `POST /api/v1/settings/presets` | Pro |
+| `Presets.GetPreset(ctx, id)` | `GET /api/v1/settings/presets/{id}` | Pro |
+| `Presets.UpdatePreset(ctx, id, *components.UpdatePresetRequest)` | `PUT /api/v1/settings/presets/{id}` | Pro |
+| `Presets.DeletePreset(ctx, name)` | `DELETE /api/v1/settings/presets/{name}` | Pro; takes the name, not the ID |
+| `Settings.Get(ctx)` | `GET /api/v1/settings` | |
+| `Settings.Update(ctx, *components.UpdateSettingsRequest)` | `PUT /api/v1/settings` | only set fields change |
+| `Usage.Get(ctx)` | `GET /api/v1/usage` | plan, limits and current period |
 
-| Name         | Type | Scheme      |
-| ------------ | ---- | ----------- |
-| `BearerAuth` | http | HTTP Bearer |
+Each method returns an `operations.*Response` holding the decoded body (for example `res.UploadResponse`) and `HTTPMeta` with the raw `*http.Request` and `*http.Response`. Request and response types live in `models/components` and are documented on [pkg.go.dev](https://pkg.go.dev/github.com/img-src-io/sdk-go).
 
-You can configure it using the `WithSecurity` option when initializing the SDK client instance. For example:
+An API key can call all of these. Account management (API keys, passkeys, account deletion, subscriptions) needs a signed-in session and is not part of the SDK.
+
+### Uploads
+
+`TargetPath` names a folder. The API appends the sanitized `File.FileName`, so `TargetPath: "blog/2024"` with `FileName: "photo.jpg"` stores `blog/2024/photo.jpg`. Leave `TargetPath` nil to store the image at the root. `File.Content` takes a `[]byte` or any `io.Reader`, such as an `*os.File`.
+
+Uploading content you already uploaded, or a name that already exists in the folder (the extension is ignored), fails with a 409 `*apierrors.ErrorResponse`. Its `Error_.Code` is `DUPLICATE_IMAGE` or `PATH_CONFLICT`, and `ExistingImage` describes the image already stored.
+
+### Optional and nullable fields
+
+Use `sdkgo.String`, `sdkgo.Int64` or `sdkgo.Pointer` for optional arguments. A few update fields can also be cleared with `null`; they use `optionalnullable.OptionalNullable[T]`:
+
 ```go
-package main
-
-import (
-	"context"
-	imgsrc "github.com/img-src-io/sdk-go"
-	"log"
-)
-
-func main() {
-	ctx := context.Background()
-
-	s := imgsrc.New(
-		imgsrc.WithSecurity("imgsrc_your_api_key_here"),
-	)
-
-	res, err := s.Settings.Get(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if res.SettingsResponse != nil {
-		// handle response
-	}
-}
-
+_, err := s.Presets.UpdatePreset(ctx, presetID, &components.UpdatePresetRequest{
+	Description: optionalnullable.From[string](nil), // send "description": null to clear it
+})
 ```
-<!-- End Authentication [security] -->
 
-<!-- Start Available Resources and Operations [operations] -->
-## Available Resources and Operations
+Leave the field unset (its zero value) to keep the current value, and use `optionalnullable.From(&v)` to set it.
 
-<details open>
-<summary>Available methods</summary>
-
-### [Images](docs/sdks/images/README.md)
-
-* [Upload](docs/sdks/images/README.md#upload) - Upload image
-* [List](docs/sdks/images/README.md#list) - List images
-* [Search](docs/sdks/images/README.md#search) - Search images
-* [GetMetadata](docs/sdks/images/README.md#getmetadata) - Get image metadata
-* [Delete](docs/sdks/images/README.md#delete) - Delete image
-* [CreateSignedURL](docs/sdks/images/README.md#createsignedurl) - Create signed URL
-* [DeletePath](docs/sdks/images/README.md#deletepath) - Delete image path
-
-### [Presets](docs/sdks/presets/README.md)
-
-* [ListPresets](docs/sdks/presets/README.md#listpresets) - List presets
-* [CreatePreset](docs/sdks/presets/README.md#createpreset) - Create preset
-* [GetPreset](docs/sdks/presets/README.md#getpreset) - Get preset
-* [UpdatePreset](docs/sdks/presets/README.md#updatepreset) - Update preset
-* [DeletePreset](docs/sdks/presets/README.md#deletepreset) - Delete preset
-
-### [Settings](docs/sdks/settings/README.md)
-
-* [Get](docs/sdks/settings/README.md#get) - Get user settings
-* [Update](docs/sdks/settings/README.md#update) - Update user settings
-
-### [Usage](docs/sdks/usage/README.md)
-
-* [Get](docs/sdks/usage/README.md#get) - Get usage statistics
-
-</details>
-<!-- End Available Resources and Operations [operations] -->
-
-<!-- Start Pagination [pagination] -->
 ## Pagination
 
-Some of the endpoints in this SDK support pagination. To use pagination, you make your SDK calls as usual, but the
-returned response object will have a `Next` method that can be called to pull down the next group of results. If the
-return value of `Next` is `nil`, then there are no more pages to be fetched.
+`Images.List` returns a response whose `Next` fetches the following page. `Next` returns nil after the last page.
 
-Here's an example of one such pagination call:
 ```go
-package main
-
-import (
-	"context"
-	imgsrc "github.com/img-src-io/sdk-go"
-	"log"
-)
-
-func main() {
-	ctx := context.Background()
-
-	s := imgsrc.New(
-		imgsrc.WithSecurity("imgsrc_your_api_key_here"),
-	)
-
-	res, err := s.Images.List(ctx, imgsrc.Pointer[int64](50), imgsrc.Pointer[int64](0), imgsrc.Pointer("blog/2024"))
-	if err != nil {
-		log.Fatal(err)
+res, err := s.Images.List(ctx, sdkgo.Int64(50), nil, sdkgo.String("blog"))
+for err == nil && res != nil {
+	for _, img := range res.ImageListResponse.Images {
+		fmt.Println(img.ID, img.Paths)
 	}
-	if res.ImageListResponse != nil {
-		for {
-			// handle items
-
-			res, err = res.Next()
-
-			if err != nil {
-				// handle error
-			}
-
-			if res == nil {
-				break
-			}
-		}
-	}
+	res, err = res.Next()
 }
-
-```
-<!-- End Pagination [pagination] -->
-
-<!-- Start Retries [retries] -->
-## Retries
-
-Some of the endpoints in this SDK support retries. If you use the SDK without any configuration, it will fall back to the default retry strategy provided by the API. However, the default retry strategy can be overridden on a per-operation basis, or across the entire SDK.
-
-To change the default retry strategy for a single API call, simply provide a `retry.Config` object to the call by using the `WithRetries` option:
-```go
-package main
-
-import (
-	"context"
-	imgsrc "github.com/img-src-io/sdk-go"
-	"github.com/img-src-io/sdk-go/retry"
-	"log"
-	"models/operations"
-)
-
-func main() {
-	ctx := context.Background()
-
-	s := imgsrc.New(
-		imgsrc.WithSecurity("imgsrc_your_api_key_here"),
-	)
-
-	res, err := s.Settings.Get(ctx, operations.WithRetries(
-		retry.Config{
-			Strategy: "backoff",
-			Backoff: &retry.BackoffStrategy{
-				InitialInterval: 1,
-				MaxInterval:     50,
-				Exponent:        1.1,
-				MaxElapsedTime:  100,
-			},
-			RetryConnectionErrors: false,
-		}))
-	if err != nil {
-		log.Fatal(err)
-	}
-	if res.SettingsResponse != nil {
-		// handle response
-	}
-}
-
-```
-
-If you'd like to override the default retry strategy for all operations that support retries, you can use the `WithRetryConfig` option at SDK initialization:
-```go
-package main
-
-import (
-	"context"
-	imgsrc "github.com/img-src-io/sdk-go"
-	"github.com/img-src-io/sdk-go/retry"
-	"log"
-)
-
-func main() {
-	ctx := context.Background()
-
-	s := imgsrc.New(
-		imgsrc.WithRetryConfig(
-			retry.Config{
-				Strategy: "backoff",
-				Backoff: &retry.BackoffStrategy{
-					InitialInterval: 1,
-					MaxInterval:     50,
-					Exponent:        1.1,
-					MaxElapsedTime:  100,
-				},
-				RetryConnectionErrors: false,
-			}),
-		imgsrc.WithSecurity("imgsrc_your_api_key_here"),
-	)
-
-	res, err := s.Settings.Get(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if res.SettingsResponse != nil {
-		// handle response
-	}
-}
-
-```
-<!-- End Retries [retries] -->
-
-<!-- Start Error Handling [errors] -->
-## Error Handling
-
-Handling errors in this SDK should largely match your expectations. All operations return a response object or an error, they will never return both.
-
-By Default, an API error will return `apierrors.APIError`. When custom error responses are specified for an operation, the SDK may also return their associated error. You can refer to respective *Errors* tables in SDK docs for more details on possible error types for each operation.
-
-For example, the `Get` function may return the following errors:
-
-| Error Type              | Status Code | Content Type     |
-| ----------------------- | ----------- | ---------------- |
-| apierrors.ErrorResponse | 401         | application/json |
-| apierrors.ErrorResponse | 500         | application/json |
-| apierrors.APIError      | 4XX, 5XX    | \*/\*            |
-
-### Example
-
-```go
-package main
-
-import (
-	"context"
-	"errors"
-	imgsrc "github.com/img-src-io/sdk-go"
-	"github.com/img-src-io/sdk-go/models/apierrors"
-	"log"
-)
-
-func main() {
-	ctx := context.Background()
-
-	s := imgsrc.New(
-		imgsrc.WithSecurity("imgsrc_your_api_key_here"),
-	)
-
-	res, err := s.Settings.Get(ctx)
-	if err != nil {
-
-		var e *apierrors.ErrorResponse
-		if errors.As(err, &e) {
-			// handle error
-			log.Fatal(e.Error())
-		}
-
-		var e *apierrors.ErrorResponse
-		if errors.As(err, &e) {
-			// handle error
-			log.Fatal(e.Error())
-		}
-
-		var e *apierrors.APIError
-		if errors.As(err, &e) {
-			// handle error
-			log.Fatal(e.Error())
-		}
-	}
-}
-
-```
-<!-- End Error Handling [errors] -->
-
-<!-- Start Server Selection [server] -->
-## Server Selection
-
-### Override Server URL Per-Client
-
-The default server can be overridden globally using the `WithServerURL(serverURL string)` option when initializing the SDK client instance. For example:
-```go
-package main
-
-import (
-	"context"
-	imgsrc "github.com/img-src-io/sdk-go"
-	"log"
-)
-
-func main() {
-	ctx := context.Background()
-
-	s := imgsrc.New(
-		imgsrc.WithServerURL("https://api.img-src.io"),
-		imgsrc.WithSecurity("imgsrc_your_api_key_here"),
-	)
-
-	res, err := s.Settings.Get(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if res.SettingsResponse != nil {
-		// handle response
-	}
-}
-
-```
-<!-- End Server Selection [server] -->
-
-<!-- Start Custom HTTP Client [http-client] -->
-## Custom HTTP Client
-
-The Go SDK makes API calls that wrap an internal HTTP client. The requirements for the HTTP client are very simple. It must match this interface:
-
-```go
-type HTTPClient interface {
-	Do(req *http.Request) (*http.Response, error)
+if err != nil {
+	log.Fatal(err)
 }
 ```
 
-The built-in `net/http` client satisfies this interface and a default client based on the built-in is provided by default. To replace this default with a client of your own, you can implement this interface yourself or provide your own client configured as desired. Here's a simple example, which adds a client with a 30 second timeout.
+## Error handling
+
+An operation returns a response or an error, never both. API errors come in two types:
+
+- `*apierrors.ErrorResponse` when the API sent its JSON error body. `Error_` holds `Code`, `Message` and `Status`; validation errors (`VALIDATION_ERROR`) list the failing fields in `Error_.Details`, and rate-limit errors carry the reset time in `Error_.RetryAfter`. `HTTPMeta.Response` gives access to the headers.
+- `*apierrors.APIError` for any other error response, with `StatusCode`, `Body` and `RawResponse`.
 
 ```go
-import (
-	"net/http"
-	"time"
+_, err := s.Images.GetMetadata(ctx, "abcdef1234567890")
 
-	"github.com/img-src-io/sdk-go"
-)
+var errResp *apierrors.ErrorResponse
+var apiErr *apierrors.APIError
+switch {
+case errors.As(err, &errResp):
+	log.Printf("%s: %s", errResp.Error_.Code, errResp.Error_.Message) // NOT_FOUND: Image not found
+case errors.As(err, &apiErr):
+	log.Printf("HTTP %d: %s", apiErr.StatusCode, apiErr.Body)
+case err != nil:
+	log.Print(err) // network error, timeout, invalid input
+}
+```
 
-var (
-	httpClient = &http.Client{Timeout: 30 * time.Second}
-	sdkClient  = imgsrc.New(imgsrc.WithClient(httpClient))
+## Rate limits and retries
+
+The API allows 100 requests per minute on the Free plan and 500 on Pro. Every response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`:
+
+```go
+res, err := s.Usage.Get(ctx)
+if err == nil {
+	fmt.Println(res.HTTPMeta.Response.Header.Get("X-RateLimit-Remaining"))
+}
+```
+
+By default the SDK retries with exponential backoff for up to five minutes when a request fails to connect, when the API answers 5xx, and when it answers 429 with a `Retry-After` header (the per-minute rate limit), waiting as long as that header says. A 429 without `Retry-After`, such as the monthly upload limit, is returned at once because retrying cannot help.
+
+Override the strategy for one call with `operations.WithRetries`, or for every call with `sdkgo.WithRetryConfig`:
+
+```go
+noRetries := retry.Config{Strategy: "none"}
+res, err := s.Settings.Get(ctx, operations.WithRetries(noRetries))
+
+s = sdkgo.New(
+	sdkgo.WithSecurity(apiKey),
+	sdkgo.WithRetryConfig(retry.Config{
+		Strategy: "backoff",
+		Backoff: &retry.BackoffStrategy{
+			InitialInterval: 500,   // ms
+			MaxInterval:     5000,  // ms
+			Exponent:        1.5,
+			MaxElapsedTime:  30000, // ms
+		},
+		RetryConnectionErrors: true,
+	}),
 )
 ```
 
-This can be a convenient way to configure timeouts, cookies, proxies, custom headers, and other low-level configuration.
-<!-- End Custom HTTP Client [http-client] -->
+## Timeouts and other options
 
-# Development
+| Option | Scope | Effect |
+|--------|-------|--------|
+| `sdkgo.WithTimeout(d)` | client | deadline for each call, retries included |
+| `operations.WithOperationTimeout(d)` | one call | same, for one call |
+| `sdkgo.WithServerURL(url)` | client | use another API host |
+| `operations.WithServerURL(url)` | one call | same, for one call |
+| `operations.WithSetHeaders(map)` | one call | add or replace request headers |
+| `sdkgo.WithClient(c)` | client | use your own `HTTPClient` (default: `http.Client` with a 60 s timeout) |
+| `sdkgo.WithSecuritySource(fn)` | client | look up the API key on every call |
 
-## Maturity
+`WithClient` accepts anything with `Do(*http.Request) (*http.Response, error)`, so you can add proxies, tracing or custom transports:
 
-This SDK is in beta, and there may be breaking changes between versions without a major version update. Therefore, we recommend pinning usage
-to a specific package version. This way, you can install the same version each time without breaking changes unless you are intentionally
-looking for the latest version.
+```go
+s := sdkgo.New(
+	sdkgo.WithSecurity(apiKey),
+	sdkgo.WithClient(&http.Client{Timeout: 30 * time.Second}),
+)
+```
 
-## Contributions
+## Development
 
-We value open-source contributions to this SDK. Feel free to open a PR or an issue with a proof of concept and we'll do our best to include it in a future release.
+```bash
+go build ./... && go vet ./... && go test ./...
+golangci-lint run
+```
 
+The tests run against a local `httptest` server. `e2e_test.go` calls the live API and runs only when `IMGSRC_API_KEY` and `IMGSRC_SERVER_URL` are set.
+
+The SDK is pre-1.0, so a minor version may contain breaking changes; pin the version you use. Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
