@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -11,9 +12,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	sdkgo "github.com/img-src-io/sdk-go"
@@ -46,6 +50,7 @@ type reply struct {
 // and records what the SDK sent.
 type fakeAPI struct {
 	t       *testing.T
+	url     string
 	mu      sync.Mutex
 	replies []reply
 	calls   []recorded
@@ -56,6 +61,7 @@ func newFakeAPI(t *testing.T, replies ...reply) (*fakeAPI, *sdkgo.Imgsrc) {
 	f := &fakeAPI{t: t, replies: replies}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
+	f.url = srv.URL
 	s := sdkgo.New(
 		sdkgo.WithSecurity("imgsrc_test_key"),
 		sdkgo.WithServerURL(srv.URL),
@@ -77,7 +83,9 @@ var fastRetries = retry.Config{
 
 func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
-	require.NoError(f.t, err)
+	// assert, not require: serve runs on the server's goroutine, where
+	// FailNow must not be called.
+	assert.NoError(f.t, err)
 
 	f.mu.Lock()
 	f.calls = append(f.calls, recorded{
@@ -615,12 +623,10 @@ func TestNonJSONErrorIsAPIError(t *testing.T) {
 
 func TestOptionsOverrideServerAndHeaders(t *testing.T) {
 	api, _ := newFakeAPI(t, reply{status: 200, body: `{"settings":` + userSettingsJSON + `}`})
-	srv := httptest.NewServer(http.HandlerFunc(api.serve))
-	t.Cleanup(srv.Close)
 
 	s := sdkgo.New(sdkgo.WithServerURL("http://127.0.0.1:1"), sdkgo.WithSecurity("Bearer imgsrc_already_prefixed"))
 	_, err := s.Settings.Get(context.Background(),
-		operations.WithServerURL(srv.URL+"/"),
+		operations.WithServerURL(api.url+"/"),
 		operations.WithSetHeaders(map[string]string{"X-E2E-Run": "1"}))
 	require.NoError(t, err)
 
@@ -675,48 +681,424 @@ func TestPathParametersRejectEmptyAndDotSegments(t *testing.T) {
 }
 
 // flakyClient fails the first call with err, then sends requests for real.
+// http.Client wraps transport errors in *url.Error; raw skips that, as a
+// custom HTTPClient might.
 type flakyClient struct {
 	err   error
+	raw   bool
 	calls int
 }
 
 func (c *flakyClient) Do(req *http.Request) (*http.Response, error) {
 	c.calls++
 	if c.calls == 1 {
+		if c.raw {
+			return nil, c.err
+		}
 		return nil, &url.Error{Op: req.Method, URL: req.URL.String(), Err: c.err}
 	}
 	return http.DefaultClient.Do(req)
 }
 
 func TestConnectionErrorRetries(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	reset := &net.OpError{Op: "read", Err: errors.New("connection reset by peer")}
+	noConnectionRetries := fastRetries
+	noConnectionRetries.RetryConnectionErrors = false
+
+	// Each method calls a preset operation, which all decode presetJSON.
+	ops := map[string]func(s *sdkgo.Imgsrc) error{
+		http.MethodPost: func(s *sdkgo.Imgsrc) error {
+			_, err := s.Presets.CreatePreset(context.Background(), &components.CreatePresetRequest{Name: "a", Params: map[string]any{}})
+			return err
+		},
+		http.MethodGet: func(s *sdkgo.Imgsrc) error {
+			_, err := s.Presets.GetPreset(context.Background(), "preset_abc123")
+			return err
+		},
+		http.MethodPut: func(s *sdkgo.Imgsrc) error {
+			_, err := s.Presets.UpdatePreset(context.Background(), "preset_abc123", nil)
+			return err
+		},
+	}
+
 	cases := []struct {
 		name      string
+		method    string
 		err       error
+		raw       bool
+		config    retry.Config
 		wantCalls int
 	}{
-		{"refused dial is retried even for POST", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, 2},
-		{"temporary DNS failure is retried", &net.OpError{Op: "dial", Err: &net.DNSError{Err: "server misbehaving", IsTemporary: true}}, 2},
-		{"unknown host is not retried", &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host", IsNotFound: true}}, 1},
-		{"reset after sending a POST is not retried", &net.OpError{Op: "read", Err: errors.New("connection reset by peer")}, 1},
+		{"refused dial is retried even for POST", http.MethodPost, refused, false, fastRetries, 2},
+		{"temporary DNS failure is retried", http.MethodPost, &net.OpError{Op: "dial", Err: &net.DNSError{Err: "server misbehaving", IsTemporary: true}}, false, fastRetries, 2},
+		{"unknown host is not retried", http.MethodPost, &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host", IsNotFound: true}}, false, fastRetries, 1},
+		{"reset after sending a POST is not retried", http.MethodPost, reset, false, fastRetries, 1},
+		{"reset after sending a GET is retried", http.MethodGet, reset, false, fastRetries, 2},
+		{"EOF after sending a PUT is retried", http.MethodPut, io.EOF, false, fastRetries, 2},
+		{"read timeout on a GET is retried", http.MethodGet, &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, false, fastRetries, 2},
+		{"RetryConnectionErrors false turns connection retries off", http.MethodGet, refused, false, noConnectionRetries, 1},
+		{"an error that is not a *url.Error is not retried", http.MethodGet, errors.New("custom client failed"), true, fastRetries, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			api, _ := newFakeAPI(t, reply{status: 201, body: presetJSON})
-			srv := httptest.NewServer(http.HandlerFunc(api.serve))
-			t.Cleanup(srv.Close)
-			client := &flakyClient{err: tc.err}
-			s := sdkgo.New(sdkgo.WithServerURL(srv.URL), sdkgo.WithClient(client), sdkgo.WithRetryConfig(fastRetries))
+			api, _ := newFakeAPI(t, reply{status: 200, body: presetJSON})
+			client := &flakyClient{err: tc.err, raw: tc.raw}
+			s := sdkgo.New(sdkgo.WithServerURL(api.url), sdkgo.WithClient(client), sdkgo.WithRetryConfig(tc.config))
 
-			_, err := s.Presets.CreatePreset(context.Background(), &components.CreatePresetRequest{Name: "a", Params: map[string]any{}})
+			err := ops[tc.method](s)
 
 			assert.Equal(t, tc.wantCalls, client.calls)
 			if tc.wantCalls == 2 {
 				require.NoError(t, err)
-				assert.Len(t, api.calls, 1)
+				require.Len(t, api.calls, 1)
+				assert.Equal(t, tc.method, api.calls[0].Method)
 			} else {
 				require.Error(t, err)
+				assert.ErrorIs(t, err, tc.err)
 				assert.Empty(t, api.calls)
 			}
 		})
 	}
+}
+
+var noRetries = operations.WithRetries(retry.Config{Strategy: "none"})
+
+// captureClient answers every request with one canned JSON body and keeps the
+// requests, so a test can see where the SDK sends them without a server.
+type captureClient struct {
+	body string
+	reqs []*http.Request
+}
+
+func (c *captureClient) Do(req *http.Request) (*http.Response, error) {
+	c.reqs = append(c.reqs, req)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(c.body)),
+		Request:    req,
+	}, nil
+}
+
+func TestServerSelection(t *testing.T) {
+	settings := `{"settings":` + userSettingsJSON + `}`
+
+	t.Run("production by default", func(t *testing.T) {
+		c := &captureClient{body: settings}
+		_, err := sdkgo.New(sdkgo.WithClient(c)).Settings.Get(context.Background())
+		require.NoError(t, err)
+		require.Len(t, c.reqs, 1)
+		assert.Equal(t, "https://api.img-src.io/api/v1/settings", c.reqs[0].URL.String())
+		assert.Empty(t, c.reqs[0].Header.Get("Authorization"), "no key configured, no header")
+	})
+
+	t.Run("templated server URL", func(t *testing.T) {
+		c := &captureClient{body: settings}
+		s := sdkgo.New(sdkgo.WithClient(c),
+			sdkgo.WithTemplatedServerURL("https://{host}/", map[string]string{"host": "api.example.test"}))
+		_, err := s.Settings.Get(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, "https://api.example.test/api/v1/settings", c.reqs[0].URL.String())
+	})
+
+	t.Run("server index out of range panics", func(t *testing.T) {
+		assert.Panics(t, func() { sdkgo.New(sdkgo.WithServerIndex(len(sdkgo.ServerList))) })
+		assert.Panics(t, func() { sdkgo.New(sdkgo.WithServerIndex(-1)) })
+	})
+}
+
+func TestSecuritySourceRunsForEachRequest(t *testing.T) {
+	api, _ := newFakeAPI(t, reply{status: 200, body: `{"settings":` + userSettingsJSON + `}`})
+	ctx := context.Background()
+
+	n := 0
+	s := sdkgo.New(sdkgo.WithServerURL(api.url), sdkgo.WithSecuritySource(func(context.Context) (components.Security, error) {
+		n++
+		return components.Security{BearerAuth: fmt.Sprintf("imgsrc_key_%d", n)}, nil
+	}))
+	_, err := s.Settings.Get(ctx)
+	require.NoError(t, err)
+	_, err = s.Settings.Get(ctx)
+	require.NoError(t, err)
+	require.Len(t, api.calls, 2)
+	assert.Equal(t, "Bearer imgsrc_key_1", api.calls[0].Header.Get("Authorization"))
+	assert.Equal(t, "Bearer imgsrc_key_2", api.calls[1].Header.Get("Authorization"))
+
+	// A failing source stops the call before anything is sent.
+	errVault := errors.New("vault unavailable")
+	s = sdkgo.New(sdkgo.WithServerURL(api.url), sdkgo.WithSecuritySource(func(context.Context) (components.Security, error) {
+		return components.Security{}, errVault
+	}))
+	_, err = s.Settings.Get(ctx)
+	assert.ErrorIs(t, err, errVault)
+	assert.Len(t, api.calls, 2)
+}
+
+// hangingServer answers nothing until the client gives up.
+func hangingServer(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestTimeouts(t *testing.T) {
+	serverURL := hangingServer(t)
+	ctx := context.Background()
+	none := sdkgo.WithRetryConfig(retry.Config{Strategy: "none"})
+
+	cases := []struct {
+		name string
+		sdk  []sdkgo.SDKOption
+		op   []operations.Option
+	}{
+		{"client timeout", []sdkgo.SDKOption{sdkgo.WithTimeout(20 * time.Millisecond), none}, nil},
+		{"operation timeout overrides the client's", []sdkgo.SDKOption{sdkgo.WithTimeout(time.Hour), none},
+			[]operations.Option{operations.WithOperationTimeout(20 * time.Millisecond)}},
+		// A timed-out attempt is retryable, so only the timeout ends the
+		// default five-minute retry loop.
+		{"timeout bounds the default retries", []sdkgo.SDKOption{sdkgo.WithTimeout(50 * time.Millisecond)}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := sdkgo.New(append([]sdkgo.SDKOption{sdkgo.WithServerURL(serverURL)}, tc.sdk...)...)
+			start := time.Now()
+			_, err := s.Usage.Get(ctx, tc.op...)
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Less(t, time.Since(start), 5*time.Second)
+		})
+	}
+}
+
+func TestCancelEndsARetryAfterWait(t *testing.T) {
+	api, s := newFakeAPI(t, reply{status: 429, headers: map[string]string{"Retry-After": "60"},
+		body: `{"error":{"code":"RATE_LIMIT_EXCEEDED","message":"Too many requests","status":429,"retry_after":1704067260}}`})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	start := time.Now()
+	_, err := s.Usage.Get(ctx)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(start), 5*time.Second, "the 60 s Retry-After wait must end with the context")
+	assert.Len(t, api.calls, 1)
+}
+
+func TestErrorStatusesBecomeErrorResponse(t *testing.T) {
+	cases := []struct {
+		status int
+		code   string
+	}{
+		{401, "UNAUTHORIZED"},
+		{403, "FORBIDDEN"}, // presets and private images on the Free plan
+		{404, "NOT_FOUND"},
+		{500, "INTERNAL_SERVER_ERROR"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			api, s := newFakeAPI(t, reply{status: tc.status,
+				body: fmt.Sprintf(`{"error":{"code":%q,"message":"m","status":%d}}`, tc.code, tc.status)})
+
+			res, err := s.Presets.ListPresets(context.Background(), noRetries)
+
+			assert.Nil(t, res)
+			var e *apierrors.ErrorResponse
+			require.ErrorAs(t, err, &e)
+			assert.Equal(t, tc.code, e.Error_.Code)
+			assert.Equal(t, int64(tc.status), e.Error_.Status)
+			assert.Equal(t, tc.status, e.HTTPMeta.Response.StatusCode)
+			assert.Nil(t, e.ExistingImage)
+			assert.Len(t, api.calls, 1)
+		})
+	}
+}
+
+func TestResponsesTheSDKCannotDecode(t *testing.T) {
+	cases := []struct {
+		name    string
+		reply   reply
+		status  int    // 0: not an *apierrors.APIError
+		message string // APIError.Message, or a substring of the error
+	}{
+		{"2xx that is not JSON", reply{status: 200, body: "<html>ok</html>", headers: map[string]string{"Content-Type": "text/html"}},
+			200, "unknown content-type received: text/html"},
+		{"2xx with malformed JSON", reply{status: 200, body: `{"plan":`}, 0, "error unmarshaling json response body"},
+		{"status outside 2xx-5xx", reply{status: 304}, 304, "unknown status code returned"},
+		{"JSON error body without a code", reply{status: 404, body: `{"message":"Not Found"}`}, 404, "API error occurred"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, s := newFakeAPI(t, tc.reply)
+
+			res, err := s.Usage.Get(context.Background(), noRetries)
+
+			assert.Nil(t, res)
+			require.Error(t, err)
+			var e *apierrors.APIError
+			if tc.status == 0 {
+				assert.False(t, errors.As(err, &e))
+				assert.Contains(t, err.Error(), tc.message)
+				return
+			}
+			require.ErrorAs(t, err, &e)
+			assert.Equal(t, tc.status, e.StatusCode)
+			assert.Equal(t, tc.message, e.Message)
+			assert.Equal(t, tc.reply.body, e.Body)
+			assert.Equal(t, tc.status, e.RawResponse.StatusCode)
+			assert.Contains(t, e.Error(), fmt.Sprintf("Status %d", tc.status))
+		})
+	}
+}
+
+func TestJSONContentTypeWithCharsetDecodes(t *testing.T) {
+	_, s := newFakeAPI(t, reply{status: 200, headers: map[string]string{"Content-Type": "application/json; charset=UTF-8"},
+		body: `{"settings":` + userSettingsJSON + `}`})
+
+	res, err := s.Settings.Get(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "john", res.SettingsResponse.Settings.Username)
+}
+
+func TestHTTPMetaKeepsTheResponseBodyAndDropsTheRequestBody(t *testing.T) {
+	_, s := newFakeAPI(t, reply{status: 201, body: uploadResponseJSON})
+
+	res, err := s.Images.Upload(context.Background(), &operations.UploadImageRequestBody{
+		File: &operations.File{FileName: "a.png", Content: []byte("png-bytes")},
+	})
+	require.NoError(t, err)
+
+	raw, err := io.ReadAll(res.HTTPMeta.Response.Body)
+	require.NoError(t, err)
+	assert.Equal(t, uploadResponseJSON, string(raw))
+	assert.Equal(t, http.NoBody, res.HTTPMeta.Request.Body)
+	assert.Nil(t, res.HTTPMeta.Request.GetBody)
+}
+
+func TestUploadFromAFile(t *testing.T) {
+	api, s := newFakeAPI(t, reply{status: 201, body: uploadResponseJSON})
+	path := filepath.Join(t.TempDir(), "scan")
+	require.NoError(t, os.WriteFile(path, []byte("file-bytes"), 0o600))
+	f, err := os.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+
+	_, err = s.Images.Upload(context.Background(), &operations.UploadImageRequestBody{
+		File: &operations.File{FileName: "scan", Content: f},
+	})
+	require.NoError(t, err)
+
+	_, file, data := multipartFields(t, api.only())
+	assert.Equal(t, "scan", file.FileName())
+	assert.Equal(t, "application/octet-stream", file.Header.Get("Content-Type"), "no extension, no known type")
+	assert.Equal(t, "file-bytes", string(data))
+}
+
+func TestUploadReadErrorIsReturnedWithoutCallingTheAPI(t *testing.T) {
+	api, s := newFakeAPI(t, reply{status: 201, body: uploadResponseJSON})
+	errDisk := errors.New("disk gone")
+
+	_, err := s.Images.Upload(context.Background(), &operations.UploadImageRequestBody{
+		File: &operations.File{FileName: "a.png", Content: iotest.ErrReader(errDisk)},
+	})
+	assert.ErrorIs(t, err, errDisk)
+	assert.Empty(t, api.calls)
+}
+
+func TestUploadPathConflictReturnsTheExistingImage(t *testing.T) {
+	existing := strings.Replace(uploadResponseJSON, `"is_new": true`, `"is_new": false`, 1)
+	_, s := newFakeAPI(t, reply{status: 409, body: `{
+		"error": {"code": "PATH_CONFLICT", "message": "An image already exists at this path", "status": 409},
+		"existing_image": ` + existing + `}`})
+
+	_, err := s.Images.Upload(context.Background(), &operations.UploadImageRequestBody{
+		File:       &operations.File{FileName: "photo.png", Content: []byte("other-bytes")},
+		TargetPath: sdkgo.String("blog/2024"),
+	})
+
+	var e *apierrors.ErrorResponse
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, "PATH_CONFLICT", e.Error_.Code)
+	require.NotNil(t, e.ExistingImage)
+	assert.Equal(t, []string{"blog/2024/photo.jpg"}, e.ExistingImage.Paths)
+}
+
+func TestListNextStopsOnAnEmptyPage(t *testing.T) {
+	// has_more with no images would otherwise request the same offset forever.
+	api, s := newFakeAPI(t, reply{status: 200, body: listPage(0, 0, 5, true)})
+
+	res, err := s.Images.List(context.Background(), nil, nil, nil)
+	require.NoError(t, err)
+	next, err := res.Next()
+	require.NoError(t, err)
+	assert.Nil(t, next)
+	assert.Len(t, api.calls, 1)
+}
+
+func TestListNextReturnsTheNextPagesError(t *testing.T) {
+	api, s := newFakeAPI(t,
+		reply{status: 200, body: listPage(0, 2, 4, true)},
+		reply{status: 500, body: `{"error":{"code":"INTERNAL_SERVER_ERROR","message":"m","status":500}}`},
+	)
+
+	res, err := s.Images.List(context.Background(), nil, nil, nil, noRetries)
+	require.NoError(t, err)
+	next, err := res.Next()
+
+	assert.Nil(t, next)
+	var e *apierrors.ErrorResponse
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, int64(500), e.Error_.Status)
+	require.Len(t, api.calls, 2, "Next reuses the call's options, so it is not retried either")
+	assert.Equal(t, map[string][]string{"offset": {"2"}}, api.calls[1].Query)
+}
+
+func TestParametersAreEscaped(t *testing.T) {
+	api, s := newFakeAPI(t, reply{status: 200, body: `{}`})
+	ctx := context.Background()
+
+	_, err := s.Images.GetMetadata(ctx, "a/b?c#d e")
+	require.NoError(t, err)
+	_, err = s.Presets.DeletePreset(ctx, "my preset/v2")
+	require.NoError(t, err)
+	_, err = s.Images.DeletePath(ctx, "jo hn", "a?b/c#d.png")
+	require.NoError(t, err)
+	_, err = s.Images.Search(ctx, "a&b=c #1", nil)
+	require.NoError(t, err)
+
+	require.Len(t, api.calls, 4)
+	assert.Equal(t, "/api/v1/images/a%2Fb%3Fc%23d%20e", api.calls[0].RawPath)
+	assert.Equal(t, "/api/v1/settings/presets/my%20preset%2Fv2", api.calls[1].RawPath)
+	assert.Equal(t, "/api/v1/images/path/jo%20hn/a%3Fb/c%23d.png", api.calls[2].RawPath)
+	for _, c := range api.calls[:3] {
+		assert.Empty(t, c.Query, "a ? in a path parameter must not start a query")
+	}
+	assert.Equal(t, map[string][]string{"q": {"a&b=c #1"}}, api.calls[3].Query)
+}
+
+func TestDeletePathTrimsLeadingSlashes(t *testing.T) {
+	// The Python, TypeScript and Rust SDKs reject a leading "/" instead.
+	// This pins the Go behaviour until the SDKs agree.
+	const deleted = `{"success":true,"message":"Path deleted","remaining_paths":[],"image_deleted":true,"deleted_at":"2025-01-21T12:00:00Z"}`
+	api, s := newFakeAPI(t, reply{status: 200, body: deleted})
+	ctx := context.Background()
+
+	for in, want := range map[string]string{
+		"/a.png":       "/api/v1/images/path/john/a.png",
+		"//blog/a.png": "/api/v1/images/path/john/blog/a.png",
+	} {
+		api.calls = nil
+		_, err := s.Images.DeletePath(ctx, "john", in)
+		require.NoError(t, err, in)
+		assert.Equal(t, want, api.only().RawPath, in)
+	}
+
+	api.calls = nil
+	for _, in := range []string{"/", "", "blog/", "blog//a.png"} {
+		_, err := s.Images.DeletePath(ctx, "john", in)
+		assert.Error(t, err, "%q leaves an empty segment", in)
+	}
+	assert.Empty(t, api.calls)
 }
