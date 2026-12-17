@@ -64,6 +64,11 @@ func TestE2EIntegration(t *testing.T) {
 	require.NoError(t, png.Encode(&pngBuf, img))
 	pngData := pngBuf.Bytes()
 
+	// A unique name keeps a leftover from an earlier run from causing a 409
+	// PATH_CONFLICT, and makes the search below match only this upload.
+	fileStem := fmt.Sprintf("go-e2e-%d", time.Now().UnixNano())
+	fileName := fileStem + ".png"
+
 	// ---- 1. GetSettings ----
 	t.Run("GetSettings", func(t *testing.T) {
 		res, err := s.Settings.Get(ctx)
@@ -90,13 +95,13 @@ func TestE2EIntegration(t *testing.T) {
 
 	// ---- 3. UploadImage ----
 	t.Run("UploadImage", func(t *testing.T) {
-		// TargetPath is a folder; the image is stored as __sdk_e2e_test/go/test-image.png.
+		// TargetPath is a folder; the image is stored as __sdk_e2e_test/go/<fileName>.
 		targetPath := sdkgo.String("__sdk_e2e_test/go")
 		visibility := components.VisibilityPublic
 
 		res, err := s.Images.Upload(ctx, &operations.UploadImageRequestBody{
 			File: &operations.File{
-				FileName: "test-image.png",
+				FileName: fileName,
 				Content:  pngData,
 			},
 			TargetPath: targetPath,
@@ -111,72 +116,44 @@ func TestE2EIntegration(t *testing.T) {
 		assert.NotEmpty(t, res.UploadResponse.URL)
 		assert.Greater(t, res.UploadResponse.Size, int64(0))
 		assert.Equal(t, components.VisibilityPublic, res.UploadResponse.Visibility)
-		assert.Equal(t, []string{"__sdk_e2e_test/go/test-image.png"}, res.UploadResponse.Paths)
+		assert.Equal(t, []string{"__sdk_e2e_test/go/" + fileName}, res.UploadResponse.Paths)
 	})
 
 	require.NotEmpty(t, uploadedImageID, "Upload must succeed before continuing")
 
-	// ---- 4. ListImages (with retry) ----
+	// ---- 4. ListImages (polled) ----
 	t.Run("ListImages", func(t *testing.T) {
-		var found bool
-		path := sdkgo.String("__sdk_e2e_test/go")
-		for attempt := 0; attempt < 5; attempt++ {
-			res, err := s.Images.List(ctx, sdkgo.Int64(50), nil, path)
-			require.NoError(t, err)
-			require.NotNil(t, res.ImageListResponse)
-
+		// An unfiltered list holds only root-level images, so only the
+		// folder listing can show the upload.
+		found := eventually(t, func() (bool, error) {
+			res, err := s.Images.List(ctx, sdkgo.Int64(50), nil, sdkgo.String("__sdk_e2e_test/go"))
+			if err != nil {
+				return false, err
+			}
 			for _, img := range res.ImageListResponse.Images {
 				if img.ID == uploadedImageID {
-					found = true
-					t.Logf("Found image in list: %s", img.ID)
-					break
+					return true, nil
 				}
 			}
-			if found {
-				break
-			}
-			// Also try without path filter
-			res2, err := s.Images.List(ctx, sdkgo.Int64(50), nil, nil)
-			require.NoError(t, err)
-			if res2.ImageListResponse != nil {
-				for _, img := range res2.ImageListResponse.Images {
-					if img.ID == uploadedImageID {
-						found = true
-						t.Logf("Found image in unfiltered list: %s", img.ID)
-						break
-					}
-				}
-			}
-			if found {
-				break
-			}
-			t.Logf("Attempt %d: image not yet in list, retrying...", attempt+1)
-			time.Sleep(2 * time.Second)
-		}
+			return false, nil
+		})
 		assert.True(t, found, "Uploaded image should appear in list")
 	})
 
-	// ---- 5. SearchImages (with retry) ----
+	// ---- 5. SearchImages (polled) ----
 	t.Run("SearchImages", func(t *testing.T) {
-		var found bool
-		for attempt := 0; attempt < 5; attempt++ {
-			res, err := s.Images.Search(ctx, "test-image", sdkgo.Int64(10))
-			require.NoError(t, err)
-			require.NotNil(t, res.SearchResponse)
-
+		found := eventually(t, func() (bool, error) {
+			res, err := s.Images.Search(ctx, fileStem, sdkgo.Int64(10))
+			if err != nil {
+				return false, err
+			}
 			for _, result := range res.SearchResponse.Results {
 				if result.ID == uploadedImageID {
-					found = true
-					t.Logf("Found image in search: %s", result.ID)
-					break
+					return true, nil
 				}
 			}
-			if found {
-				break
-			}
-			t.Logf("Attempt %d: image not yet in search results, retrying...", attempt+1)
-			time.Sleep(2 * time.Second)
-		}
+			return false, nil
+		})
 		assert.True(t, found, "Uploaded image should appear in search results")
 	})
 
@@ -360,4 +337,26 @@ func isHTTPStatus(err error, statusCode int) bool {
 		return errResp.Error_.Status == int64(statusCode)
 	}
 	return false
+}
+
+// eventually calls check until it reports true, and gives up after 10
+// seconds. The API is eventually consistent, so a new upload may take a moment
+// to show up; the wait starts short and doubles up to one second.
+func eventually(t *testing.T, check func() (bool, error)) bool {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	wait := 100 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		ok, err := check()
+		require.NoError(t, err)
+		if ok {
+			return true
+		}
+		if time.Now().Add(wait).After(deadline) {
+			return false
+		}
+		t.Logf("Attempt %d: not there yet, retrying in %s", attempt, wait)
+		time.Sleep(wait)
+		wait = min(2*wait, time.Second)
+	}
 }
