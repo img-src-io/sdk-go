@@ -68,7 +68,7 @@ All methods take a `context.Context` first and optional `operations.Option` valu
 | `Images.Delete(ctx, id)` | `DELETE /api/v1/images/{id}` | deletes every path |
 | `Images.CreateSignedURL(ctx, id, *components.CreateSignedURLRequest)` | `POST /api/v1/images/{id}/signed-url` | Pro; body may be nil (1 hour) |
 | `Images.UpdateVisibility(ctx, id, components.UpdateVisibilityRequest)` | `PATCH /api/v1/images/{id}/visibility` | private needs Pro |
-| `Images.DeletePath(ctx, username, filepath)` | `DELETE /api/v1/images/path/{username}/{filepath}` | deletes the image with its last path |
+| `Images.DeletePath(ctx, username, filepath)` | `DELETE /api/v1/images/path/{username}/{filepath}` | deletes the image with its last path; `filepath` must not start with `/` |
 | `Presets.ListPresets(ctx)` | `GET /api/v1/settings/presets` | Pro |
 | `Presets.CreatePreset(ctx, *components.CreatePresetRequest)` | `POST /api/v1/settings/presets` | Pro |
 | `Presets.GetPreset(ctx, id)` | `GET /api/v1/settings/presets/{id}` | Pro |
@@ -150,7 +150,11 @@ if err == nil {
 }
 ```
 
-By default the SDK retries with exponential backoff for up to five minutes when a request fails to connect, when the API answers 5xx, and when it answers 429 with a `Retry-After` header (the per-minute rate limit), waiting as long as that header says. A 429 without `Retry-After`, such as the monthly upload limit, is returned at once because retrying cannot help.
+By default the SDK retries with exponential backoff for up to five minutes (`MaxElapsedTime`) when a request fails to connect, when the API answers 5xx, and when it answers 429 with a `Retry-After` header (the per-minute rate limit), waiting as long as that header says. Some failures are not retried:
+
+- A 429 without `Retry-After`, such as the monthly upload limit (`LIMIT_EXCEEDED`), is returned at once because retrying cannot help.
+- A 429 whose `Retry-After` is longer than the time left before `MaxElapsedTime` is returned at once instead of waited out. No wait between attempts runs past `MaxElapsedTime`.
+- POST requests change state on the server: `Images.Upload` stores an image, `Presets.CreatePreset` a preset, and `Images.CreateSignedURL` mints a URL and revokes the image's previous one. They are retried only when the connection failed before the request was sent (connection refused, DNS failure, dial or TLS handshake timeout) and on a 429 with `Retry-After`, which the API sends before it handles the request. A timeout waiting for the response, a reset or EOF after sending, and any 5xx are returned to you: the API may already have stored the image or preset, and a retry of an upload or preset would fail with 409. GET, PUT, PATCH and DELETE requests keep the rules above.
 
 Override the strategy for one call with `operations.WithRetries`, or for every call with `sdkgo.WithRetryConfig`:
 

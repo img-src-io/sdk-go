@@ -22,7 +22,7 @@ import (
 	"github.com/img-src-io/sdk-go/retry"
 )
 
-const sdkVersion = "0.4.0"
+const sdkVersion = "0.4.1"
 
 // The format is shared with the other img-src SDKs.
 const userAgent = "speakeasy-sdk/go " + sdkVersion + " 2.795.8 1.0.0 github.com/img-src-io/sdk-go"
@@ -135,7 +135,8 @@ func WithSecuritySource(security func(context.Context) (components.Security, err
 // WithRetryConfig replaces the default retry strategy for every operation.
 // By default the SDK retries connection errors, 5xx responses and 429
 // responses that carry Retry-After, with exponential backoff for up to five
-// minutes.
+// minutes. POST requests are retried only when the connection failed before
+// the request was sent, or on a 429 with Retry-After.
 func WithRetryConfig(retryConfig retry.Config) SDKOption {
 	return func(sdk *Imgsrc) {
 		sdk.retryConfig = &retryConfig
