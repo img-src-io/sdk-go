@@ -2,10 +2,12 @@ package sdkgo_test
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -235,7 +238,8 @@ func TestUploadRejectsMissingFileWithoutCallingTheAPI(t *testing.T) {
 
 func TestUploadRetryResendsTheWholeBody(t *testing.T) {
 	api, s := newFakeAPI(t,
-		reply{status: 500, body: `{"error":{"code":"INTERNAL_SERVER_ERROR","message":"Failed to upload image","status":500}}`},
+		reply{status: 429, headers: map[string]string{"Retry-After": "0"},
+			body: `{"error":{"code":"RATE_LIMIT_EXCEEDED","message":"Too many requests","status":429,"retry_after":1704067260}}`},
 		reply{status: 201, body: uploadResponseJSON},
 	)
 
@@ -418,7 +422,7 @@ func TestDeletePathKeepsSlashesAndEscapesSegments(t *testing.T) {
 	const deleted = `{"success":true,"message":"Path deleted","remaining_paths":["other/a"],"image_deleted":false,"deleted_at":"2025-01-21T12:00:00Z"}`
 	api, s := newFakeAPI(t, reply{status: 200, body: deleted})
 
-	res, err := s.Images.DeletePath(context.Background(), "john", "/blog/2024/my photo%1.webp")
+	res, err := s.Images.DeletePath(context.Background(), "john", "blog/2024/my photo%1.webp")
 	require.NoError(t, err)
 
 	call := api.only()
@@ -568,17 +572,139 @@ func TestRateLimitIsRetriedAfterRetryAfter(t *testing.T) {
 }
 
 func TestQuota429WithoutRetryAfterIsNotRetried(t *testing.T) {
-	api, s := newFakeAPI(t, reply{status: 429,
-		body: `{"error":{"code":"LIMIT_EXCEEDED","message":"Monthly upload limit reached","status":429}}`})
+	ops := map[string]func(s *sdkgo.Imgsrc) error{
+		"POST upload": func(s *sdkgo.Imgsrc) error {
+			_, err := s.Images.Upload(context.Background(), &operations.UploadImageRequestBody{
+				File: &operations.File{FileName: "a.png", Content: []byte("x")},
+			})
+			return err
+		},
+		"GET usage": func(s *sdkgo.Imgsrc) error { _, err := s.Usage.Get(context.Background()); return err },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			api, s := newFakeAPI(t, reply{status: 429,
+				body: `{"error":{"code":"LIMIT_EXCEEDED","message":"Monthly upload limit reached","status":429}}`})
 
-	_, err := s.Images.Upload(context.Background(), &operations.UploadImageRequestBody{
-		File: &operations.File{FileName: "a.png", Content: []byte("x")},
-	})
+			err := op(s)
+
+			var e *apierrors.ErrorResponse
+			require.ErrorAs(t, err, &e)
+			assert.Equal(t, "LIMIT_EXCEEDED", e.Error_.Code)
+			assert.Len(t, api.calls, 1)
+		})
+	}
+}
+
+// A 5xx can follow a committed write: the upload handler answers 500 when a
+// step after its D1 batch fails, and the preset handler when the KV write
+// after its INSERT fails. A retried POST would then meet 409
+// DUPLICATE_IMAGE or DUPLICATE_NAME instead of the original error, so POST
+// is retried only on the rate limit's 429, which the API sends before any
+// handler runs. Other methods still retry 5xx.
+func TestServerErrorRetriesByMethod(t *testing.T) {
+	const serverError = `{"error":{"code":"INTERNAL_SERVER_ERROR","message":"m","status":500}}`
+	cases := []struct {
+		name      string
+		status    int
+		ok        string
+		op        func(s *sdkgo.Imgsrc) error
+		wantCalls int
+	}{
+		{"POST upload", 500, uploadResponseJSON, func(s *sdkgo.Imgsrc) error {
+			_, err := s.Images.Upload(context.Background(), &operations.UploadImageRequestBody{
+				File: &operations.File{FileName: "a.png", Content: []byte("x")},
+			})
+			return err
+		}, 1},
+		{"POST create preset", 503, presetJSON, func(s *sdkgo.Imgsrc) error {
+			_, err := s.Presets.CreatePreset(context.Background(), &components.CreatePresetRequest{Name: "a", Params: map[string]any{}})
+			return err
+		}, 1},
+		{"POST signed URL", 502, `{"signed_url":"u","expires_at":1}`, func(s *sdkgo.Imgsrc) error {
+			_, err := s.Images.CreateSignedURL(context.Background(), "abcdef1234567890", nil)
+			return err
+		}, 1},
+		{"GET preset", 500, presetJSON, func(s *sdkgo.Imgsrc) error {
+			_, err := s.Presets.GetPreset(context.Background(), "preset_abc123")
+			return err
+		}, 2},
+		{"PUT preset", 503, presetJSON, func(s *sdkgo.Imgsrc) error {
+			_, err := s.Presets.UpdatePreset(context.Background(), "preset_abc123", nil)
+			return err
+		}, 2},
+		{"DELETE image", 502, `{"success":true,"message":"Image deleted","deleted_paths":[],"deleted_at":"2025-01-21T12:00:00Z"}`,
+			func(s *sdkgo.Imgsrc) error {
+				_, err := s.Images.Delete(context.Background(), "abcdef1234567890")
+				return err
+			}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api, s := newFakeAPI(t, reply{status: tc.status, body: serverError}, reply{status: 200, body: tc.ok})
+
+			err := tc.op(s)
+
+			assert.Len(t, api.calls, tc.wantCalls)
+			if tc.wantCalls == 1 {
+				var e *apierrors.ErrorResponse
+				require.ErrorAs(t, err, &e)
+				assert.Equal(t, tc.status, e.HTTPMeta.Response.StatusCode)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestRetryAfterIsWaitedWhenItFitsTheRetryBudget(t *testing.T) {
+	api, s := newFakeAPI(t,
+		reply{status: 429, headers: map[string]string{"Retry-After": "1"},
+			body: `{"error":{"code":"RATE_LIMIT_EXCEEDED","message":"Too many requests","status":429,"retry_after":1704067260}}`},
+		reply{status: 200, body: `{"settings":` + userSettingsJSON + `}`},
+	)
+
+	start := time.Now()
+	_, err := s.Settings.Get(context.Background(), operations.WithRetries(retry.Config{
+		Strategy: "backoff",
+		Backoff:  &retry.BackoffStrategy{InitialInterval: 1, MaxInterval: 5, Exponent: 1, MaxElapsedTime: 5000},
+	}))
+
+	require.NoError(t, err)
+	assert.Len(t, api.calls, 2)
+	assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond)
+}
+
+func TestRetryAfterBeyondTheRetryBudgetReturnsThe429AtOnce(t *testing.T) {
+	api, s := newFakeAPI(t, reply{status: 429, headers: map[string]string{"Retry-After": "60"},
+		body: `{"error":{"code":"RATE_LIMIT_EXCEEDED","message":"Too many requests","status":429,"retry_after":1704067260}}`})
+
+	start := time.Now()
+	_, err := s.Usage.Get(context.Background()) // fastRetries: MaxElapsedTime 2 s
 
 	var e *apierrors.ErrorResponse
 	require.ErrorAs(t, err, &e)
-	assert.Equal(t, "LIMIT_EXCEEDED", e.Error_.Code)
+	assert.Equal(t, "RATE_LIMIT_EXCEEDED", e.Error_.Code)
+	assert.Equal(t, "60", e.HTTPMeta.Response.Header.Get("Retry-After"))
 	assert.Len(t, api.calls, 1)
+	assert.Less(t, time.Since(start), time.Second)
+}
+
+func TestBackoffNeverWaitsPastMaxElapsedTime(t *testing.T) {
+	api, s := newFakeAPI(t, reply{status: 503, body: `{"error":{"code":"SERVICE_UNAVAILABLE","message":"m","status":503}}`})
+
+	start := time.Now()
+	_, err := s.Usage.Get(context.Background(), operations.WithRetries(retry.Config{
+		Strategy: "backoff",
+		// The first backoff wait is 750-1250 ms, far past the 200 ms budget.
+		Backoff: &retry.BackoffStrategy{InitialInterval: 1000, MaxInterval: 1000, Exponent: 1, MaxElapsedTime: 200},
+	}))
+
+	var e *apierrors.ErrorResponse
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, 503, e.HTTPMeta.Response.StatusCode)
+	assert.Len(t, api.calls, 2, "one retry, after the wait was cut to the time left")
+	assert.Less(t, time.Since(start), 600*time.Millisecond)
 }
 
 func TestRetriesGiveUpWithTheLastError(t *testing.T) {
@@ -634,8 +760,8 @@ func TestOptionsOverrideServerAndHeaders(t *testing.T) {
 	assert.Equal(t, "/api/v1/settings", call.RawPath)
 	assert.Equal(t, "Bearer imgsrc_already_prefixed", call.Header.Get("Authorization"))
 	assert.Equal(t, "1", call.Header.Get("X-E2E-Run"))
-	assert.Contains(t, call.Header.Get("User-Agent"), "sdk/go 0.4.0")
-	assert.Equal(t, "0.4.0", s.SDKVersion)
+	assert.Contains(t, call.Header.Get("User-Agent"), "sdk/go 0.4.1")
+	assert.Equal(t, "0.4.1", s.SDKVersion)
 }
 
 func TestUploadSendsNonASCIIFileNamesRaw(t *testing.T) {
@@ -731,6 +857,9 @@ func TestConnectionErrorRetries(t *testing.T) {
 		wantCalls int
 	}{
 		{"refused dial is retried even for POST", http.MethodPost, refused, false, fastRetries, 2},
+		{"dial timeout is retried even for POST", http.MethodPost, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}, false, fastRetries, 2},
+		{"read timeout after sending a POST is not retried", http.MethodPost, &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, false, fastRetries, 1},
+		{"EOF after sending a POST is not retried", http.MethodPost, io.EOF, false, fastRetries, 1},
 		{"temporary DNS failure is retried", http.MethodPost, &net.OpError{Op: "dial", Err: &net.DNSError{Err: "server misbehaving", IsTemporary: true}}, false, fastRetries, 2},
 		{"unknown host is not retried", http.MethodPost, &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host", IsNotFound: true}}, false, fastRetries, 1},
 		{"reset after sending a POST is not retried", http.MethodPost, reset, false, fastRetries, 1},
@@ -880,7 +1009,10 @@ func TestCancelEndsARetryAfterWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(20*time.Millisecond, cancel)
 	start := time.Now()
-	_, err := s.Usage.Get(ctx)
+	_, err := s.Usage.Get(ctx, operations.WithRetries(retry.Config{
+		Strategy: "backoff",
+		Backoff:  &retry.BackoffStrategy{InitialInterval: 1, MaxInterval: 5, Exponent: 1, MaxElapsedTime: 120000},
+	}))
 
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Less(t, time.Since(start), 5*time.Second, "the 60 s Retry-After wait must end with the context")
@@ -1078,27 +1210,136 @@ func TestParametersAreEscaped(t *testing.T) {
 	assert.Equal(t, map[string][]string{"q": {"a&b=c #1"}}, api.calls[3].Query)
 }
 
-func TestDeletePathTrimsLeadingSlashes(t *testing.T) {
-	// The Python, TypeScript and Rust SDKs reject a leading "/" instead.
-	// This pins the Go behaviour until the SDKs agree.
-	const deleted = `{"success":true,"message":"Path deleted","remaining_paths":[],"image_deleted":true,"deleted_at":"2025-01-21T12:00:00Z"}`
-	api, s := newFakeAPI(t, reply{status: 200, body: deleted})
-	ctx := context.Background()
+func TestDeletePathRejectsALeadingSlash(t *testing.T) {
+	// A leading "/" leaves an empty segment, like "", "." and "..": the SDKs
+	// reject it before sending rather than guess which path was meant.
+	api, s := newFakeAPI(t, reply{status: 200, body: `{}`})
 
-	for in, want := range map[string]string{
-		"/a.png":       "/api/v1/images/path/john/a.png",
-		"//blog/a.png": "/api/v1/images/path/john/blog/a.png",
-	} {
-		api.calls = nil
-		_, err := s.Images.DeletePath(ctx, "john", in)
-		require.NoError(t, err, in)
-		assert.Equal(t, want, api.only().RawPath, in)
-	}
-
-	api.calls = nil
-	for _, in := range []string{"/", "", "blog/", "blog//a.png"} {
-		_, err := s.Images.DeletePath(ctx, "john", in)
+	for _, in := range []string{"/a.png", "//blog/a.png", "/", "", "blog/", "blog//a.png"} {
+		_, err := s.Images.DeletePath(context.Background(), "john", in)
 		assert.Error(t, err, "%q leaves an empty segment", in)
 	}
 	assert.Empty(t, api.calls)
+}
+
+// A TLS handshake that times out never sent the request, so even a POST is
+// retried.
+func TestTLSHandshakeTimeoutIsRetriedForPOST(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, presetJSON)
+	}))
+	t.Cleanup(srv.Close)
+	// The first connection goes to a listener that accepts and stays silent.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = silent.Close() })
+	go func() {
+		for {
+			conn, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+
+	var dials atomic.Int32
+	transport := srv.Client().Transport.(*http.Transport).Clone()
+	transport.TLSHandshakeTimeout = 50 * time.Millisecond
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			addr = silent.Addr().String()
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	s := sdkgo.New(sdkgo.WithServerURL(srv.URL), sdkgo.WithClient(&http.Client{Transport: transport}), sdkgo.WithRetryConfig(fastRetries))
+
+	res, err := s.Presets.CreatePreset(context.Background(), &components.CreatePresetRequest{Name: "a", Params: map[string]any{}})
+
+	require.NoError(t, err)
+	assert.Equal(t, "preset_abc123", res.Preset.ID)
+	assert.Equal(t, int32(2), dials.Load())
+}
+
+// A certificate the client does not trust fails the same way on every
+// attempt, so it is not retried even though nothing was sent.
+func TestTLSCertificateErrorIsNotRetried(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("the request must not reach the server")
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // the rejected handshake logs
+	t.Cleanup(srv.Close)
+
+	var dials atomic.Int32
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}}
+	s := sdkgo.New(sdkgo.WithServerURL(srv.URL), sdkgo.WithClient(&http.Client{Transport: transport}), sdkgo.WithRetryConfig(fastRetries))
+
+	_, err := s.Usage.Get(context.Background())
+
+	var certErr *tls.CertificateVerificationError
+	require.ErrorAs(t, err, &certErr)
+	assert.Equal(t, int32(1), dials.Load())
+}
+
+// The API may already have acted on a request whose response headers never
+// came, so a POST is not retried after such a timeout; a GET is.
+func TestResponseHeaderTimeoutRetriesOnlyIdempotentMethods(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			<-r.Context().Done() // the client gives up waiting for headers
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, presetJSON)
+	}))
+	t.Cleanup(srv.Close)
+
+	ops := map[string]struct {
+		op        func(s *sdkgo.Imgsrc) error
+		wantCalls int
+	}{
+		"POST": {func(s *sdkgo.Imgsrc) error {
+			_, err := s.Presets.CreatePreset(context.Background(), &components.CreatePresetRequest{Name: "a", Params: map[string]any{}})
+			return err
+		}, 1},
+		"GET": {func(s *sdkgo.Imgsrc) error {
+			_, err := s.Presets.GetPreset(context.Background(), "preset_abc123")
+			return err
+		}, 2},
+	}
+	for name, tc := range ops {
+		t.Run(name, func(t *testing.T) {
+			mu.Lock()
+			calls = 0
+			mu.Unlock()
+			client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 50 * time.Millisecond}}
+			s := sdkgo.New(sdkgo.WithServerURL(srv.URL), sdkgo.WithClient(client), sdkgo.WithRetryConfig(fastRetries))
+
+			err := tc.op(s)
+
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, tc.wantCalls, calls)
+			if tc.wantCalls == 1 {
+				require.Error(t, err)
+				var urlErr *url.Error
+				require.ErrorAs(t, err, &urlErr)
+				assert.True(t, urlErr.Timeout())
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

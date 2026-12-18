@@ -224,12 +224,13 @@ func (s *Images) UpdateVisibility(ctx context.Context, id string, body component
 
 // DeletePath removes one path from an image (DELETE
 // /api/v1/images/path/{username}/{filepath}). filepath may contain slashes
-// ("blog/2024/photo.webp") and may omit the extension. When the last path is
-// removed, the image itself is deleted. username must be the caller's own.
+// ("blog/2024/photo.webp") and may omit the extension, but must not start
+// with "/". When the last path is removed, the image itself is deleted.
+// username must be the caller's own.
 func (s *Images) DeletePath(ctx context.Context, username string, filepath string, opts ...operations.Option) (*operations.DeleteImagePathResponse, error) {
 	out, meta, err := send[components.PathDeleteResponse](ctx, s.sdk, apiRequest{
 		method: http.MethodDelete,
-		path:   "/api/v1/images/path/" + url.PathEscape(username) + "/" + escapePath(strings.TrimLeft(filepath, "/")),
+		path:   "/api/v1/images/path/" + url.PathEscape(username) + "/" + escapePath(filepath),
 	}, opts)
 	if err != nil {
 		return nil, err

@@ -8,9 +8,11 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/img-src-io/sdk-go/retry"
@@ -72,18 +74,42 @@ func Retry(ctx context.Context, cfg *retry.Config, retryable func(*http.Response
 	return resp, nil
 }
 
+// notSentError wraps a transport error that came before net/http had a
+// connection for the request, so the request never left the client.
+type notSentError struct{ err error }
+
+func (e *notSentError) Error() string { return e.err.Error() }
+func (e *notSentError) Unwrap() error { return e.err }
+
+// Do sends req with do. When net/http fails before it has a connection for
+// req (a dial, TLS handshake or proxy failure, or a client timeout during
+// any of them), the error is marked so that the retry loop knows the request
+// was never sent. A client that is not built on net/http fires no trace
+// hooks, and its errors stay unmarked.
+func Do(do func(*http.Request) (*http.Response, error), req *http.Request) (*http.Response, error) {
+	var gettingConn, gotConn atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) { gettingConn.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+	}
+	res, err := do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	if err != nil && gettingConn.Load() && !gotConn.Load() {
+		return nil, &notSentError{err}
+	}
+	return res, err
+}
+
 // retryableConnectionError returns err unchanged if a retry may help and
-// wraps it as permanent otherwise. A failed dial or a temporary DNS
-// failure never sent the request, so it is retried for every method. Broken connections are
-// retried only for idempotent methods, because the server may already have
-// acted on the request.
+// wraps it as permanent otherwise. A failed dial, a temporary DNS failure,
+// or a timeout, EOF or reset before net/http had a connection (see Do) never
+// sent the request, so it is retried for every method. Any
+// other failure may come after the server acted on the request: POST, which
+// creates something, is not retried then, and broken connections are
+// retried only for idempotent methods.
 func retryableConnectionError(err error) error {
 	urlError := new(url.Error)
 	if !errors.As(err, &urlError) {
 		return retry.Permanent(err)
-	}
-	if urlError.Timeout() {
-		return err
 	}
 
 	// An unknown host stays unknown; other DNS and dial failures may pass.
@@ -99,7 +125,21 @@ func retryableConnectionError(err error) error {
 		return err
 	}
 
-	if !slices.Contains(idempotentHTTPMethods, strings.ToUpper(urlError.Op)) {
+	// An unsent request is safe to retry for every method, but only a
+	// transient failure is worth it: a certificate or proxy authentication
+	// error fails the same way next time.
+	var notSent *notSentError
+	sent := !errors.As(err, &notSent)
+
+	// http.Client sets Op to the method, as in "Post".
+	method := strings.ToUpper(urlError.Op)
+	if sent && method == http.MethodPost {
+		return retry.Permanent(err)
+	}
+	if urlError.Timeout() {
+		return err
+	}
+	if sent && !slices.Contains(idempotentHTTPMethods, method) {
 		return retry.Permanent(err)
 	}
 	msg := err.Error()
@@ -124,17 +164,24 @@ func retryWithBackoff(ctx context.Context, s *retry.BackoffStrategy, operation f
 			return permanent.Unwrap()
 		}
 
-		if time.Since(start) >= maxElapsedTime {
+		left := maxElapsedTime - time.Since(start)
+		if left <= 0 {
 			return err
 		}
 
+		// No wait runs past MaxElapsedTime. A Retry-After the budget cannot
+		// cover ends the loop at once, so the caller gets the 429 now rather
+		// than after a wait that leads nowhere.
 		var next time.Duration
 		var temporary *retry.TemporaryError
 		if errors.As(err, &temporary) {
 			next = temporary.RetryAfter()
 		}
+		if next > left {
+			return err
+		}
 		if next <= 0 {
-			next = nextInterval(s, attempt)
+			next = min(nextInterval(s, attempt), left)
 		}
 
 		timer := time.NewTimer(next)

@@ -132,7 +132,8 @@ func send[T any](ctx context.Context, s *Imgsrc, r apiRequest, opts []operations
 		retryConfig = s.retryConfig
 	}
 
-	httpRes, err := utils.Retry(ctx, retryConfig, retryableResponse, func() (*http.Response, error) {
+	retryable := func(res *http.Response) bool { return retryableResponse(r.method, res) }
+	httpRes, err := utils.Retry(ctx, retryConfig, retryable, func() (*http.Response, error) {
 		// Each attempt needs an unread body.
 		if req.GetBody != nil {
 			fresh, err := req.GetBody()
@@ -141,7 +142,7 @@ func send[T any](ctx context.Context, s *Imgsrc, r apiRequest, opts []operations
 			}
 			req.Body = fresh
 		}
-		res, err := s.client.Do(req)
+		res, err := utils.Do(s.client.Do, req)
 		if err != nil {
 			return nil, fmt.Errorf("error sending request: %w", err)
 		}
@@ -192,13 +193,21 @@ func send[T any](ctx context.Context, s *Imgsrc, r apiRequest, opts []operations
 	}
 }
 
-// retryableResponse reports whether a response is worth retrying. A 429
-// without Retry-After is a quota the next attempt would hit again (for
-// example the monthly upload limit), so only a 429 with Retry-After, the
-// per-minute rate limit, is retried.
-func retryableResponse(res *http.Response) bool {
+// retryableResponse reports whether a response to a method request is worth
+// retrying. A 429 without Retry-After is a quota the next attempt would hit
+// again (for example the monthly upload limit), so only a 429 with
+// Retry-After, the per-minute rate limit, is retried. The API sends that 429
+// from its rate limiter before any handler runs, so it is safe for POST too.
+// A 5xx is not: the upload and create-preset handlers can answer 500 after
+// their write committed, and the retry would then fail with 409; the
+// signed-URL handler may already have revoked the previous URL. A 5xx does
+// not prove that nothing changed, so POST retries no 5xx.
+func retryableResponse(method string, res *http.Response) bool {
 	if res.StatusCode == http.StatusTooManyRequests {
 		return res.Header.Get("Retry-After") != ""
+	}
+	if method == http.MethodPost {
+		return false
 	}
 	return res.StatusCode >= 500 && res.StatusCode < 600
 }
