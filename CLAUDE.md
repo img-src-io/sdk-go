@@ -44,9 +44,11 @@ Every operation is a few lines: build an `apiRequest` (method, escaped path, que
 - Upload is multipart with the fields `file`, `target_path` and `visibility`. `target_path` is a folder; the API appends the file part's name.
 - `Images.List` filters by folder with the query parameter `path`, and `Next()` pages with `has_more` and `offset + len(images)`.
 - `DeletePreset` takes the preset name; `GetPreset` and `UpdatePreset` take the ID.
-- A nil JSON request body is sent as `{}`, never `null`. `CreateSignedURL` depends on this: the API reads `expires_in_seconds` (default 3600) from the body and fails without one.
+- A nil JSON request body is sent as `{}`, never `null`. `CreateSignedURL` depends on this: the API reads `expires_in_seconds` (default 3600) from the body.
 - Errors: a 4xx/5xx JSON body `{"error": {...}}` becomes `*apierrors.ErrorResponse` (409 upload conflicts add `existing_image`); everything else becomes `*apierrors.APIError`.
-- Retries cover connection errors, 5xx, and 429 only when it carries `Retry-After`. A 429 without it (monthly quota) must not be retried.
+- Retries cover connection errors, 5xx, and 429 only when it carries `Retry-After`. A 429 without it (monthly quota) must not be retried. A `Retry-After` longer than the time left in `MaxElapsedTime` returns the 429 at once, and no backoff wait runs past `MaxElapsedTime`.
+- POST (`Upload`, `CreatePreset`, `CreateSignedURL`) is retried only on a 429 with `Retry-After`, which the rate limiter sends before any handler runs, and on failures before the request was sent: dial or DNS errors, and transient errors (timeout, EOF, reset) before net/http had a connection, which `utils.Do` detects with `httptrace`. Never on a 5xx or after sending: those handlers can answer 500 after they stored the result, and a retry then gets 409. Certificate and proxy-auth errors are never retried. The method decides this in `retryableResponse(method, res)` (`client.go`).
+- `DeletePath` rejects a `filepath` that starts with `/` before sending (an empty segment); it used to trim the slash and delete the trimmed path.
 
 ### Key patterns
 
